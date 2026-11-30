@@ -169,6 +169,9 @@ pub enum NoteNaming {
     Letters,
     Solfege,
     Latin,
+    /// Suggested finger numbers (1 = thumb .. 5 = little finger). Only meaningful for
+    /// falling notes; keys have no fingering of their own.
+    Fingering,
 }
 
 impl NoteNaming {
@@ -183,6 +186,7 @@ impl NoteNaming {
             Self::Latin => [
                 "Do", "", "Re", "", "Mi", "Fa", "", "Sol", "", "La", "", "Si",
             ],
+            Self::Fingering => return "",
         };
         names[note_id as usize]
     }

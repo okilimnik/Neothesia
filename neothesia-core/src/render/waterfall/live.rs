@@ -59,6 +59,7 @@ impl LiveWaterfallRenderer {
                 channel,
                 track_id: 0,
                 track_color_id: 0,
+                finger: None,
             },
         );
     }

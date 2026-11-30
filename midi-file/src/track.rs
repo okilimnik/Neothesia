@@ -29,6 +29,8 @@ pub struct MidiNote {
     pub channel: u8,
     pub track_id: usize,
     pub track_color_id: usize,
+    /// Suggested finger, 1 = thumb .. 5 = little finger. Filled in by [`crate::fingering`].
+    pub finger: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,7 @@ impl EventsBuilder {
                 channel: active.channel,
                 track_id,
                 track_color_id,
+                finger: None,
             };
 
             self.notes.push(note);

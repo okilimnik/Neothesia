@@ -206,6 +206,7 @@ fn note_naming_row(
             NoteNaming::Letters => locals::settings::note_naming_letters(),
             NoteNaming::Solfege => locals::settings::note_naming_solfege(),
             NoteNaming::Latin => locals::settings::note_naming_latin(),
+            NoteNaming::Fingering => locals::settings::note_naming_fingering(),
         })
         .collect();
 
@@ -371,7 +372,12 @@ impl super::MenuScene {
                                     .id("select_waterfall_note_naming")
                                     .title(locals::settings::naming_style())
                                     .subtitle(locals::settings::naming_style_waterfall_subtitle()),
-                                &[NoteNaming::Letters, NoteNaming::Solfege, NoteNaming::Latin],
+                                &[
+                                    NoteNaming::Letters,
+                                    NoteNaming::Solfege,
+                                    NoteNaming::Latin,
+                                    NoteNaming::Fingering,
+                                ],
                                 ctx.config.waterfall_note_naming(),
                             ) {
                                 ctx.config.set_waterfall_note_naming(naming);

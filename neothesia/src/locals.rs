@@ -323,6 +323,14 @@ pub mod settings {
         }
     }
 
+    pub fn note_naming_fingering() -> String {
+        match LOCAL.as_str() {
+            "pl" => "Palcowanie (1-5)".into(),
+            "de" => "Fingersatz (1-5)".into(),
+            _ => "Fingering (1-5)".into(),
+        }
+    }
+
     pub fn key_glow() -> String {
         match LOCAL.as_str() {
             "pl" => "Poświata klawiszy".into(),

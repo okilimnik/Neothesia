@@ -53,7 +53,7 @@ impl MidiFile {
         let tempo_track = TempoTrack::build(&smf.tracks, u_per_quarter_note);
 
         let mut track_color_id = 0;
-        let tracks: Vec<MidiTrack> = smf
+        let mut tracks: Vec<MidiTrack> = smf
             .tracks
             .iter()
             .enumerate()
@@ -67,6 +67,8 @@ impl MidiFile {
                 track
             })
             .collect();
+
+        crate::fingering::assign_fingering(&mut tracks);
 
         let measures = {
             let last_note_end = tracks

@@ -4,14 +4,14 @@ use super::{KeyboardRenderer, TextRenderer, waterfall::NoteList};
 
 #[derive(Default)]
 struct LabelsCache {
-    labels: Option<[(glyphon::Buffer, f32); 12]>,
+    labels: Option<Vec<(glyphon::Buffer, f32)>>,
     neutral_width: f32,
     naming: NoteNaming,
 }
 
 impl LabelsCache {
     #[profiling::function]
-    fn get(&mut self, keyboard: &KeyboardRenderer) -> &[(glyphon::Buffer, f32); 12] {
+    fn get(&mut self, keyboard: &KeyboardRenderer) -> &[(glyphon::Buffer, f32)] {
         let font_system = crate::font_system::font_system();
         let font_system = &mut font_system.borrow_mut();
 
@@ -21,23 +21,34 @@ impl LabelsCache {
         if self.labels.is_none() || self.neutral_width != neutral_width {
             let label_width = sharp_width;
 
-            let labels = std::array::from_fn(|note_id| {
-                let mut buffer = glyphon::Buffer::new(
-                    font_system,
-                    glyphon::Metrics::new(label_width, label_width),
-                );
-                buffer.set_wrap(glyphon::Wrap::None);
-                buffer.set_text(
-                    self.naming.note_name(note_id as u8),
-                    &glyphon::Attrs::new().family(glyphon::Family::SansSerif),
-                    glyphon::Shaping::Basic,
-                    None,
-                );
-                buffer.shape_until_scroll(font_system, false);
+            let texts: Vec<String> = if self.naming == NoteNaming::Fingering {
+                (1..=5).map(|finger: u8| finger.to_string()).collect()
+            } else {
+                (0..12)
+                    .map(|note_id| self.naming.note_name(note_id).to_string())
+                    .collect()
+            };
 
-                let (text_width, _) = TextRenderer::measure(&buffer);
-                (buffer, text_width)
-            });
+            let labels = texts
+                .iter()
+                .map(|text| {
+                    let mut buffer = glyphon::Buffer::new(
+                        font_system,
+                        glyphon::Metrics::new(label_width, label_width),
+                    );
+                    buffer.set_wrap(glyphon::Wrap::None);
+                    buffer.set_text(
+                        text,
+                        &glyphon::Attrs::new().family(glyphon::Family::SansSerif),
+                        glyphon::Shaping::Basic,
+                        None,
+                    );
+                    buffer.shape_until_scroll(font_system, false);
+
+                    let (text_width, _) = TextRenderer::measure(&buffer);
+                    (buffer, text_width)
+                })
+                .collect();
 
             self.labels = Some(labels);
             self.neutral_width = neutral_width;
@@ -89,6 +100,7 @@ impl NoteLabels {
         let range_start = layout.range.start() as usize;
         let label_width = layout.sizing.sharp_width;
 
+        let fingering = self.labels_cache.naming == NoteNaming::Fingering;
         let labels = self.labels_cache.get(keyboard);
         let animation_speed = animation_speed / scale;
 
@@ -97,15 +109,20 @@ impl NoteLabels {
             .inner
             .iter()
             .filter(|note| layout.range.contains(note.note) && note.channel != 9)
-            .map(|note| {
-                let (buffer, text_width) = &labels[(note.note % 12) as usize];
+            .filter_map(|note| {
+                let label_idx = if fingering {
+                    note.finger? as usize - 1
+                } else {
+                    (note.note % 12) as usize
+                };
+                let (buffer, text_width) = &labels[label_idx];
 
                 let key = &layout.keys[note.note as usize - range_start];
                 let x = key.x() + (key.width() - text_width) / 2.0;
                 let y =
                     self.pos.y - (note.start.as_secs_f32() - time) * animation_speed - label_width;
 
-                (buffer, x, y)
+                Some((buffer, x, y))
             })
             // Stop iteration once we reach top of the screen
             .take_while(|(_buffer, _x, y)| *y > 0.0)
