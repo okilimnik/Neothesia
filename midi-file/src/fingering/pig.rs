@@ -7,7 +7,7 @@
 //! is the right hand and 1 the left, and finger is e.g. `2`, `-2` (left hand), `3_1`
 //! (substitution; the first finger is used) or `0` (no fingering given).
 
-use super::{Hand, HandNote, finger_hand};
+use super::{Hand, HandNote, Weights, finger_hand_with};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PigNote {
@@ -78,14 +78,19 @@ pub fn parse(text: &str) -> Result<Vec<PigNote>, String> {
     Ok(notes)
 }
 
-/// Run [`finger_hand`] on both hands and count `(matching, fingered)` notes.
+/// Run [`super::finger_hand`] on both hands and count `(matching, fingered)` notes.
 /// Notes without a reference fingering are played but not scored.
 pub fn score(notes: &[PigNote]) -> (usize, usize) {
+    score_with(notes, &Weights::DEFAULT)
+}
+
+/// [`score`] with custom cost weights.
+pub fn score_with(notes: &[PigNote], weights: &Weights) -> (usize, usize) {
     let (mut hit, mut scored) = (0, 0);
     for hand in [Hand::Right, Hand::Left] {
         let part: Vec<&PigNote> = notes.iter().filter(|n| n.hand == hand).collect();
         let input: Vec<HandNote> = part.iter().map(|n| n.note).collect();
-        for (n, ours) in part.iter().zip(finger_hand(&input, hand)) {
+        for (n, ours) in part.iter().zip(finger_hand_with(&input, hand, weights)) {
             if let Some(expected) = n.finger {
                 scored += 1;
                 if ours == Some(expected) {
@@ -125,7 +130,7 @@ mod tests {
 /// drops below the floor. `cargo test -p midi-file clementi -- --nocapture` prints it.
 #[test]
 fn clementi_benchmark() {
-    const MIN_MATCH_RATE: f32 = 66.0;
+    const MIN_MATCH_RATE: f32 = 69.5;
 
     let dir = concat!(
         env!("CARGO_MANIFEST_DIR"),

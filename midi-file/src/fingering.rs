@@ -20,6 +20,8 @@ use crate::MidiTrack;
 #[cfg(test)]
 mod corpus;
 pub mod pig;
+#[cfg(test)]
+mod tune;
 
 const DRUM_CHANNEL: u8 = 9;
 const SPLIT_POINT: u8 = 60; // Middle C
@@ -27,6 +29,116 @@ const SPLIT_POINT: u8 = 60; // Middle C
 const CHORD_WINDOW: Duration = Duration::from_millis(30);
 /// A rest at least this long lets the hand reposition freely.
 const REPOSITION_REST: f32 = 0.5;
+/// Notes closer than this count as fast for repeated notes and crossings.
+const FAST_IOI: f32 = 0.2;
+/// A gap of at least this long between notes counts as detached.
+const DETACHED_GAP: f32 = 0.08;
+
+macro_rules! weights {
+    ($($(#[doc = $doc:literal])* $name:ident = $default:expr,)*) => {
+        /// Weights of the fingering cost model. [`Weights::DEFAULT`] is what the app uses.
+        ///
+        /// Defaults were fitted with `fingering::tune` (see there), except the timing
+        /// weights and `stretch`, which the benchmarks can't judge.
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Weights {
+            $($(#[doc = $doc])* pub $name: f32,)*
+        }
+
+        impl Weights {
+            pub const DEFAULT: Self = Self { $($name: $default,)* };
+            pub const NAMES: &[&str] = &[$(stringify!($name)),*];
+
+            pub fn values(&self) -> Vec<f32> {
+                vec![$(self.$name),*]
+            }
+
+            pub fn from_values(values: &[f32]) -> Self {
+                let mut it = values.iter().copied();
+                Self { $($name: it.next().expect("too few weights"),)* }
+            }
+        }
+
+        impl Default for Weights {
+            fn default() -> Self {
+                Self::DEFAULT
+            }
+        }
+    };
+}
+
+weights! {
+    /// Per semitone outside the relaxed span, finger pairs with the thumb
+    span_thumb = 1.33,
+    /// Per semitone outside the relaxed span, other finger pairs
+    span_other = 2.0,
+    /// Per semitone the thumb travels when crossing
+    crossing_distance = 1.0,
+    /// Per semitone outside the comfortable span
+    stretch = 2.0,
+    /// Per semitone outside the practical span
+    impractical = 10.0,
+    /// Thumb on a black key, regardless of context
+    thumb_on_black = 6.0,
+    /// Moving the thumb onto a black key
+    thumb_on_black_move = 6.0,
+    /// ... coming from a white key
+    thumb_on_black_from_white = 6.0,
+    /// Little finger onto a black key coming from a white key
+    five_on_black_from_white = 2.0,
+    /// Using finger 4 or 5
+    weak_finger = 0.0,
+    /// Finger 3 followed by 4
+    three_to_four = 1.0,
+    /// ... with 4 on a black key above a white 3
+    four_on_black = 0.0,
+    /// Base cost of a thumb crossing on one level (white-white, black-black)
+    crossing = 2.66,
+    /// Factor on `crossing` with the thumb on white and the finger on black
+    crossing_thumb_white = 0.5,
+    /// Extra for a crossing with the thumb on black and the finger on white
+    crossing_thumb_black = 2.0,
+    /// Extra for crossing under/over finger 2
+    crossing_under_2 = 0.75,
+    /// Extra for crossing under/over finger 4
+    crossing_under_4 = 4.0,
+    /// Per semitone away from a relaxed five-finger position
+    natural = 0.1,
+    /// Same finger on a fast repeated note
+    fast_repeat = 2.0,
+    /// Same finger on a different key, detached
+    detached_slide = 1.0,
+    /// ... per semitone
+    detached_slide_per_semitone = 0.2,
+    /// Same finger on a different key, legato
+    slide = 50.0,
+    /// Factor on pairwise costs for detached notes
+    detached = 0.6,
+    /// Factor on `drift` after a long rest, when the hand can lift and reposition
+    rest = 0.25,
+    /// Per semitone the hand position moves between single notes
+    drift = 0.3,
+    /// Per semitone the hand position moves around chords
+    chord_drift = 1.0,
+    /// A finger moving to another key between chords
+    chord_slide = 1.33,
+    /// Factor on span costs inside a chord
+    chord_span = 1.0,
+    /// Same finger on the 1st and 3rd of three notes, different keys
+    triple_same_finger = 2.0,
+    /// ... per semitone
+    triple_same_finger_per_semitone = 0.5,
+    /// Half change of hand position over three notes
+    position_change_half = 1.0,
+    /// Full change of hand position over three notes
+    position_change_full = 2.0,
+    /// Per semitone of hand-position change over three notes
+    position_change_size = 1.0,
+    /// Fingers 3, 4 and 5 on three consecutive notes
+    three_four_five = 0.5,
+    /// Thumb or little finger on a black key followed by a white key
+    black_then_white = 6.0,
+}
 
 /// Comfort table for finger pairs `(lo, hi)` with `lo < hi`, in semitones from the
 /// lower-numbered finger to the higher one (right hand):
@@ -84,16 +196,16 @@ struct Event {
 }
 
 /// Cost of a span between two fingers, `s` semitones apart from `lo` to `hi`.
-fn span_cost(lo: u8, hi: u8, s: i32) -> f32 {
+fn span_cost(lo: u8, hi: u8, s: i32, w: &Weights) -> f32 {
     let [min_prac, min_comf, min_rel, max_rel, max_comf, max_prac] = span_table(lo, hi);
     let thumb = lo == 1;
-    let per_semitone = if thumb { 1.0 } else { 2.0 };
+    let per_semitone = if thumb { w.span_thumb } else { w.span_other };
 
     let mut cost = 0.0;
     if thumb && s <= 0 {
         // Thumb crossing: cost grows with how far the thumb travels, not with the
         // distance from the relaxed span (which would favour crossing under 2).
-        cost += (1 - s) as f32;
+        cost += (1 - s) as f32 * w.crossing_distance;
     } else if s < min_rel {
         cost += (min_rel - s) as f32 * per_semitone;
     }
@@ -101,25 +213,25 @@ fn span_cost(lo: u8, hi: u8, s: i32) -> f32 {
         cost += (s - max_rel) as f32 * per_semitone;
     }
     if s < min_comf {
-        cost += (min_comf - s) as f32 * 2.0;
+        cost += (min_comf - s) as f32 * w.stretch;
     }
     if s > max_comf {
-        cost += (s - max_comf) as f32 * 2.0;
+        cost += (s - max_comf) as f32 * w.stretch;
     }
     if s < min_prac {
-        cost += (min_prac - s) as f32 * 10.0;
+        cost += (min_prac - s) as f32 * w.impractical;
     }
     if s > max_prac {
-        cost += (s - max_prac) as f32 * 10.0;
+        cost += (s - max_prac) as f32 * w.impractical;
     }
     cost
 }
 
 /// Cost of a finger sitting on a key, independent of context.
-fn key_cost(finger: u8, key: Key) -> f32 {
+fn key_cost(finger: u8, key: Key, w: &Weights) -> f32 {
     let mut cost = 0.0;
     if key.black && finger == 1 {
-        cost += 2.0;
+        cost += w.thumb_on_black;
     }
     cost
 }
@@ -157,56 +269,51 @@ impl Timing {
     }
 }
 
-/// Notes closer than this count as fast for repeated notes and crossings.
-const FAST_IOI: f32 = 0.2;
-/// A gap of at least this long between notes counts as detached.
-const DETACHED_GAP: f32 = 0.08;
-/// Same finger on a different key without a gap.
-const SLIDE_COST: f32 = 50.0;
-/// Cost per semitone the hand's five-finger position moves between single notes.
-const POSITION_DRIFT_WEIGHT: f32 = 0.3;
-
 /// Cost of moving from finger `fa` on `a` to finger `fb` on `b` (single notes).
-fn move_cost(fa: u8, a: Key, fb: u8, b: Key, timing: Timing) -> f32 {
+fn move_cost(fa: u8, a: Key, fb: u8, b: Key, timing: Timing, w: &Weights) -> f32 {
     let d = b.x - a.x;
 
     if fa == fb {
         return if d == 0 {
             // Slow repeated notes stay on one finger; fast ones change fingers (3-2-1).
-            if timing.ioi < FAST_IOI { 2.0 } else { 0.0 }
+            if timing.ioi < FAST_IOI {
+                w.fast_repeat
+            } else {
+                0.0
+            }
         } else if timing.is_detached() {
             // Detached: the hand can simply move with the same finger.
-            1.0 + d.abs() as f32 * 0.2
+            w.detached_slide + d.abs() as f32 * w.detached_slide_per_semitone
         } else {
             // Legato with the same finger on a different key is essentially impossible.
-            SLIDE_COST + d.abs() as f32 * 0.5
+            w.slide + d.abs() as f32 * 0.5
         };
     }
 
     let (lo, hi, s) = if fa < fb { (fa, fb, d) } else { (fb, fa, -d) };
-    let mut cost = span_cost(lo, hi, s) + natural_deviation(lo, hi, s);
+    let mut cost = span_cost(lo, hi, s, w) + natural_deviation(lo, hi, s, w);
 
     // Weak fingers
     if fb == 4 || fb == 5 {
-        cost += 1.0;
+        cost += w.weak_finger;
     }
     // 3 then 4 is awkward, and worse with 4 on a black key above a white 3
     if fa == 3 && fb == 4 {
-        cost += 1.0;
+        cost += w.three_to_four;
         if b.black && !a.black {
-            cost += 1.0;
+            cost += w.four_on_black;
         }
     }
     // Thumb on black key, worse when coming from a white key
     if fb == 1 && b.black {
-        cost += 1.0;
+        cost += w.thumb_on_black_move;
         if !a.black {
-            cost += 2.0;
+            cost += w.thumb_on_black_from_white;
         }
     }
     // Little finger on black key coming from white
     if fb == 5 && b.black && !a.black {
-        cost += 2.0;
+        cost += w.five_on_black_from_white;
     }
     // Thumb crossings (thumb under / finger over), after Parncutt's thumb-passing rule:
     // cheapest with the thumb on a white key and the other finger on a black key
@@ -216,35 +323,35 @@ fn move_cost(fa: u8, a: Key, fb: u8, b: Key, timing: Timing) -> f32 {
     if lo == 1 && s < 0 {
         let (thumb, other) = if fa == 1 { (a, b) } else { (b, a) };
         let mut crossing = match (thumb.black, other.black) {
-            (false, true) => CROSSING_COST * 0.5,
-            (true, false) => CROSSING_COST + 2.0,
-            _ => CROSSING_COST,
+            (false, true) => w.crossing * w.crossing_thumb_white,
+            (true, false) => w.crossing + w.crossing_thumb_black,
+            _ => w.crossing,
         };
         // Under 3 is the natural crossing. Under 2 gives many small position
         // changes; under 4 the thumb has to reach further under the hand.
         crossing += match hi {
-            2 => 1.0,
-            4 => CROSSING_UNDER_4,
+            2 => w.crossing_under_2,
+            4 => w.crossing_under_4,
             _ => 0.0,
         };
         cost += crossing * timing.speed();
     }
 
     if timing.is_detached() {
-        cost *= 0.6;
+        cost *= w.detached;
     }
     cost
 }
 
 /// Parncutt's three-note rules for consecutive single notes `a`, `b`, `c`.
-fn triple_cost(fa: u8, a: Key, fb: u8, b: Key, fc: u8, c: Key) -> f32 {
+fn triple_cost(fa: u8, a: Key, fb: u8, b: Key, fc: u8, c: Key, w: &Weights) -> f32 {
     let d = c.x - a.x;
     let mut cost = 0.0;
 
     if fa == fc {
         // Same finger on the 1st and 3rd note, different keys: the hand has moved.
         if d != 0 {
-            cost += 2.0 + d.abs() as f32 * 0.5;
+            cost += w.triple_same_finger + d.abs() as f32 * w.triple_same_finger_per_semitone;
         }
     } else {
         let (lo, hi, s) = if fa < fc { (fa, fc, d) } else { (fc, fa, -d) };
@@ -254,13 +361,17 @@ fn triple_cost(fa: u8, a: Key, fb: u8, b: Key, fc: u8, c: Key) -> f32 {
         if s < min_comf || s > max_comf {
             let between = (a.x < b.x && b.x < c.x) || (a.x > b.x && b.x > c.x);
             let full = fb == 1 && between && (s < min_prac || s > max_prac);
-            cost += if full { 2.0 } else { 1.0 };
+            cost += if full {
+                w.position_change_full
+            } else {
+                w.position_change_half
+            };
         }
         // Position-change size
         if s < min_comf {
-            cost += (min_comf - s) as f32;
+            cost += (min_comf - s) as f32 * w.position_change_size;
         } else if s > max_comf {
-            cost += (s - max_comf) as f32;
+            cost += (s - max_comf) as f32 * w.position_change_size;
         }
     }
 
@@ -268,37 +379,33 @@ fn triple_cost(fa: u8, a: Key, fb: u8, b: Key, fc: u8, c: Key) -> f32 {
     let mut group = [fa, fb, fc];
     group.sort_unstable();
     if group == [3, 4, 5] {
-        cost += 1.0;
+        cost += w.three_four_five;
     }
 
     // Thumb / little finger on a black key followed by a white key
     if b.black && !c.black && (fb == 1 || fb == 5) {
-        cost += 2.0;
+        cost += w.black_then_white;
     }
 
     cost
 }
 
 /// Small tie-breaker preferring spans that match a relaxed five-finger position.
-fn natural_deviation(lo: u8, hi: u8, s: i32) -> f32 {
+fn natural_deviation(lo: u8, hi: u8, s: i32, w: &Weights) -> f32 {
     let natural = FINGER_OFFSET[hi as usize - 1] - FINGER_OFFSET[lo as usize - 1];
-    (s as f32 - natural).abs() * NATURAL_WEIGHT
+    (s as f32 - natural).abs() * w.natural
 }
 
-const NATURAL_WEIGHT: f32 = 0.1;
-const CROSSING_COST: f32 = 2.0;
-const CROSSING_UNDER_4: f32 = 3.0;
-
-fn chord_cost(fingers: &[u8], keys: &[Key]) -> f32 {
+fn chord_cost(fingers: &[u8], keys: &[Key], w: &Weights) -> f32 {
     let mut cost: f32 = fingers
         .iter()
         .zip(keys)
-        .map(|(f, k)| key_cost(*f, *k))
+        .map(|(f, k)| key_cost(*f, *k, w))
         .sum();
     for i in 1..fingers.len() {
         let s = keys[i].x - keys[i - 1].x;
-        cost += span_cost(fingers[i - 1], fingers[i], s) * 2.0;
-        cost += natural_deviation(fingers[i - 1], fingers[i], s);
+        cost += span_cost(fingers[i - 1], fingers[i], s, w) * w.chord_span;
+        cost += natural_deviation(fingers[i - 1], fingers[i], s, w);
     }
     cost
 }
@@ -312,38 +419,50 @@ fn anchor(fingers: &[u8], keys: &[Key]) -> f32 {
     sum / fingers.len() as f32
 }
 
-fn transition_cost(a: &Event, fa: &[u8], b: &Event, fb: &[u8]) -> f32 {
+fn transition_cost(a: &Event, fa: &[u8], b: &Event, fb: &[u8], w: &Weights) -> f32 {
     let timing = Timing::between(a, b);
-    let cost = if a.keys.len() == 1 && b.keys.len() == 1 {
+    if timing.is_rest() {
+        // The hand lifts during a rest: spans and crossings don't apply, only a
+        // slight preference for not moving the hand far.
+        return (anchor(fa, &a.keys) - anchor(fb, &b.keys)).abs() * w.drift * w.rest;
+    }
+    if a.keys.len() == 1 && b.keys.len() == 1 {
         // Position thinking: prefer keeping the hand in one five-finger position.
         let drift = (anchor(fa, &a.keys) - anchor(fb, &b.keys)).abs();
-        move_cost(fa[0], a.keys[0], fb[0], b.keys[0], timing) + drift * POSITION_DRIFT_WEIGHT
+        move_cost(fa[0], a.keys[0], fb[0], b.keys[0], timing, w) + drift * w.drift
     } else {
         // Chords: penalise moving the whole hand, and sliding a finger to another note.
-        let mut cost = (anchor(fa, &a.keys) - anchor(fb, &b.keys)).abs() * 0.5;
+        let mut cost = (anchor(fa, &a.keys) - anchor(fb, &b.keys)).abs() * w.chord_drift;
         for (f, key) in fb.iter().zip(&b.keys) {
             if let Some(i) = fa.iter().position(|x| x == f)
                 && a.keys[i].x != key.x
             {
-                cost += 1.0;
+                cost += w.chord_slide;
             }
         }
         cost
-    };
-
-    if timing.is_rest() { cost * 0.25 } else { cost }
+    }
 }
 
 /// Second-order cost over three consecutive events. Only single notes played
 /// without a long rest in between are linked this way.
-fn second_order_cost(a: &Event, fa: &[u8], b: &Event, fb: &[u8], c: &Event, fc: &[u8]) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn second_order_cost(
+    a: &Event,
+    fa: &[u8],
+    b: &Event,
+    fb: &[u8],
+    c: &Event,
+    fc: &[u8],
+    w: &Weights,
+) -> f32 {
     if a.keys.len() != 1 || b.keys.len() != 1 || c.keys.len() != 1 {
         return 0.0;
     }
     if Timing::between(a, b).is_rest() || Timing::between(b, c).is_rest() {
         return 0.0;
     }
-    triple_cost(fa[0], a.keys[0], fb[0], b.keys[0], fc[0], c.keys[0])
+    triple_cost(fa[0], a.keys[0], fb[0], b.keys[0], fc[0], c.keys[0], w)
 }
 
 /// All strictly increasing finger tuples of length `k`.
@@ -368,7 +487,7 @@ fn finger_combinations(k: usize) -> Vec<Vec<u8>> {
 ///
 /// Second-order Viterbi: the state is the fingering of the previous and the current
 /// event, so costs can look at three consecutive events.
-fn solve(events: &[Event]) -> Vec<Vec<u8>> {
+fn solve(events: &[Event], w: &Weights) -> Vec<Vec<u8>> {
     let n = events.len();
     if n == 0 {
         return Vec::new();
@@ -381,7 +500,7 @@ fn solve(events: &[Event]) -> Vec<Vec<u8>> {
     let local: Vec<Vec<f32>> = states
         .iter()
         .zip(events)
-        .map(|(st, e)| st.iter().map(|s| chord_cost(s, &e.keys)).collect())
+        .map(|(st, e)| st.iter().map(|s| chord_cost(s, &e.keys, w)).collect())
         .collect();
 
     if n == 1 {
@@ -400,7 +519,7 @@ fn solve(events: &[Event]) -> Vec<Vec<u8>> {
             cost.push(
                 local[0][p]
                     + local[1][c]
-                    + transition_cost(&events[0], &states[0][p], &events[1], &states[1][c]),
+                    + transition_cost(&events[0], &states[0][p], &events[1], &states[1][c], w),
             );
         }
     }
@@ -411,8 +530,13 @@ fn solve(events: &[Event]) -> Vec<Vec<u8>> {
         let mut next_back = Vec::with_capacity(width(i - 1) * width(i));
         for p in 0..width(i - 1) {
             for c in 0..width(i) {
-                let trans =
-                    transition_cost(&events[i - 1], &states[i - 1][p], &events[i], &states[i][c]);
+                let trans = transition_cost(
+                    &events[i - 1],
+                    &states[i - 1][p],
+                    &events[i],
+                    &states[i][c],
+                    w,
+                );
                 let (best_pp, best) = (0..width(i - 2))
                     .map(|pp| {
                         let triple = second_order_cost(
@@ -422,6 +546,7 @@ fn solve(events: &[Event]) -> Vec<Vec<u8>> {
                             &states[i - 1][p],
                             &events[i],
                             &states[i][c],
+                            w,
                         );
                         (pp, cost[pp * width(i - 1) + p] + triple)
                     })
@@ -526,13 +651,18 @@ fn build_events(notes: &[HandNote], hand: Hand) -> Vec<Event> {
 /// Suggest a finger (1 = thumb .. 5 = little finger) for each note played by one hand.
 /// Notes that can't be fingered (more than five keys at once) get `None`.
 pub fn finger_hand(notes: &[HandNote], hand: Hand) -> Vec<Option<u8>> {
+    finger_hand_with(notes, hand, &Weights::DEFAULT)
+}
+
+/// [`finger_hand`] with custom cost weights, for tuning.
+pub fn finger_hand_with(notes: &[HandNote], hand: Hand, weights: &Weights) -> Vec<Option<u8>> {
     let mut fingers = vec![None; notes.len()];
     let events = build_events(notes, hand);
 
     // Chords with more than five distinct keys in one hand can't be fingered;
     // leave them unlabelled and solve the runs between them independently.
     for run in events.split(|e| e.keys.len() > 5) {
-        for (event, event_fingers) in run.iter().zip(solve(run)) {
+        for (event, event_fingers) in run.iter().zip(solve(run, weights)) {
             for (members, finger) in event.members.iter().zip(event_fingers) {
                 for &n in members {
                     fingers[n] = Some(finger);
@@ -798,9 +928,10 @@ mod debug {
         let mut total = 0.0;
         let mut line = String::new();
         for i in 0..events.len() {
-            let local = chord_cost(&f[i], &events[i].keys);
+            let w = &Weights::DEFAULT;
+            let local = chord_cost(&f[i], &events[i].keys, w);
             let trans = if i >= 1 {
-                transition_cost(&events[i - 1], &f[i - 1], &events[i], &f[i])
+                transition_cost(&events[i - 1], &f[i - 1], &events[i], &f[i], w)
             } else {
                 0.0
             };
@@ -812,6 +943,7 @@ mod debug {
                     &f[i - 1],
                     &events[i],
                     &f[i],
+                    w,
                 )
             } else {
                 0.0

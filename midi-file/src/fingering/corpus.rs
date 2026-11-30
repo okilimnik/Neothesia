@@ -4,12 +4,12 @@
 //! per-category match rate. The test fails if the overall match rate drops below
 //! [`MIN_MATCH_RATE`], so changes to the cost model can't silently make things worse.
 
-use super::{Hand, HandNote, finger_hand};
+use super::{Hand, HandNote, Weights, finger_hand, finger_hand_with};
 
 /// Overall match rate the algorithm must keep, in percent.
-const MIN_MATCH_RATE: f32 = 85.0;
+const MIN_MATCH_RATE: f32 = 91.0;
 
-struct Case {
+pub(super) struct Case {
     category: &'static str,
     name: String,
     hand: Hand,
@@ -105,7 +105,7 @@ fn exact_case(
 /// (name, tonic pitch class, RH first finger + pattern, LH first finger + pattern)
 type ScaleFingering = (&'static str, u8, (u8, [u8; 7]), (u8, [u8; 7]));
 
-fn cases() -> Vec<Case> {
+pub(super) fn cases() -> Vec<Case> {
     use Hand::*;
 
     #[rustfmt::skip]
@@ -173,6 +173,21 @@ fn cases() -> Vec<Case> {
     ));
 
     cases
+}
+
+/// `(matching, scored)` notes over all cases.
+pub(super) fn score_with(cases: &[Case], weights: &Weights) -> (usize, usize) {
+    let (mut hit, mut scored) = (0, 0);
+    for case in cases {
+        let got = finger_hand_with(&case.notes, case.hand, weights);
+        for (g, e) in got.iter().zip(&case.expected) {
+            if let Some(e) = e {
+                scored += 1;
+                hit += usize::from(*g == Some(*e));
+            }
+        }
+    }
+    (hit, scored)
 }
 
 #[test]
