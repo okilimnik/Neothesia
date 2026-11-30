@@ -986,3 +986,82 @@ mod debug {
         );
     }
 }
+
+#[cfg(test)]
+mod motif_stats {
+    //! Why there's no "keep repeated motifs consistent" rule: on the Clementi set the
+    //! algorithm already reuses a motif's fingering more often than the editor does
+    //! (about 84% vs 76% for 5-note motifs), and adding a consistency cost lowered
+    //! the match rate at every weight and motif length tried.
+
+    use super::*;
+    use std::collections::HashMap;
+
+    const MOTIF_LEN: usize = 5;
+
+    /// How consistently repeated motifs are fingered, by the editor and by us:
+    /// share of (occurrence, position) pairs that match the first occurrence.
+    #[test]
+    #[ignore]
+    fn motif_consistency() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fingering-data/clementi-op42"
+        );
+        let (mut ed_same, mut ed_total, mut our_same, mut our_total) = (0, 0, 0, 0);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "txt") {
+                continue;
+            }
+            let notes = pig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for hand in [Hand::Right, Hand::Left] {
+                let part: Vec<_> = notes.iter().filter(|n| n.hand == hand).collect();
+                let input: Vec<HandNote> = part.iter().map(|n| n.note).collect();
+                let events = build_events(&input, hand);
+                if events.len() < MOTIF_LEN * 2 {
+                    continue;
+                }
+                let ours = solve(&events, &Weights::DEFAULT);
+                let editor: Vec<Option<u8>> = events
+                    .iter()
+                    .map(|e| part[e.members[0][0]].finger.filter(|_| e.keys.len() == 1))
+                    .collect();
+
+                let mut groups: HashMap<Vec<(i32, bool)>, Vec<usize>> = HashMap::new();
+                for start in 0..=events.len() - MOTIF_LEN {
+                    let w = &events[start..start + MOTIF_LEN];
+                    if w.iter().any(|e| e.keys.len() != 1) {
+                        continue;
+                    }
+                    let shape = w
+                        .iter()
+                        .map(|e| (e.keys[0].x - w[0].keys[0].x, e.keys[0].black))
+                        .collect();
+                    let s = groups.entry(shape).or_default();
+                    if s.last().is_none_or(|l| start >= l + MOTIF_LEN) {
+                        s.push(start);
+                    }
+                }
+                for starts in groups.values().filter(|s| s.len() >= 2) {
+                    let first = starts[0];
+                    for &start in &starts[1..] {
+                        for k in 0..MOTIF_LEN {
+                            if let (Some(a), Some(b)) = (editor[first + k], editor[start + k]) {
+                                ed_total += 1;
+                                ed_same += usize::from(a == b);
+                            }
+                            our_total += 1;
+                            our_same += usize::from(ours[first + k][0] == ours[start + k][0]);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "editor consistency {:.1}% ({ed_same}/{ed_total}), ours {:.1}% ({our_same}/{our_total})",
+            ed_same as f32 * 100.0 / ed_total as f32,
+            our_same as f32 * 100.0 / our_total as f32
+        );
+    }
+}
