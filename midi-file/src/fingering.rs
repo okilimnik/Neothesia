@@ -75,6 +75,9 @@ weights! {
     impractical = 10.0,
     /// Thumb on a black key, regardless of context
     thumb_on_black = 6.0,
+    /// Thumb on a black key inside a chord, instead of `thumb_on_black`. Set by hand
+    /// on PianoVAM (the melodic 6.0 led to 1-4-1 on one key around chords)
+    chord_thumb_on_black = 1.5,
     /// Moving the thumb onto a black key
     thumb_on_black_move = 6.0,
     /// ... coming from a white key
@@ -400,11 +403,18 @@ fn natural_deviation(lo: u8, hi: u8, s: i32, w: &Weights) -> f32 {
 }
 
 fn chord_cost(fingers: &[u8], keys: &[Key], w: &Weights) -> f32 {
-    let mut cost: f32 = fingers
-        .iter()
-        .zip(keys)
-        .map(|(f, k)| key_cost(*f, *k, w))
-        .sum();
+    let mut cost: f32 = if keys.len() == 1 {
+        key_cost(fingers[0], keys[0], w)
+    } else {
+        // In a chord the hand sits over the black keys anyway, so the thumb on a
+        // black key is far less awkward than in a melodic line.
+        fingers
+            .iter()
+            .zip(keys)
+            .filter(|(f, k)| **f == 1 && k.black)
+            .count() as f32
+            * w.chord_thumb_on_black
+    };
     for i in 1..fingers.len() {
         let s = keys[i].x - keys[i - 1].x;
         cost += span_cost(fingers[i - 1], fingers[i], s, w) * w.chord_span;
@@ -838,6 +848,28 @@ mod tests {
     fn left_hand_c_major_scale_ascending() {
         let up = C_MAJOR_UP.map(|p| p - 12);
         assert_eq!(melody(&up, Hand::Left), [5, 4, 3, 2, 1, 3, 2, 1]);
+    }
+
+    /// From the left hand of Imagine Dragons' Radioactive: E3 stays under the
+    /// hand instead of going 1-4-1 to keep the thumb off G#3.
+    #[test]
+    fn left_hand_thumb_on_black_key_in_chord() {
+        let note = |start: f32, end: f32, pitch: u8| HandNote { start, end, pitch };
+        let notes = [
+            note(0.0, 1.0, 40),
+            note(0.0, 1.0, 47),
+            note(0.0, 1.0, 52),
+            note(1.0, 1.5, 52),
+            note(1.0, 1.5, 56),
+            note(1.5, 1.75, 52),
+            note(1.75, 2.0, 47),
+        ];
+        let fingers: Vec<u8> = finger_hand(&notes, Hand::Left)
+            .into_iter()
+            .map(|f| f.unwrap())
+            .collect();
+        // E2-B2-E3 with 5-2-1, then E3-G#3 with 2-1 (was 4-2)
+        assert_eq!(fingers[..5], [5, 2, 1, 2, 1]);
     }
 
     #[test]
