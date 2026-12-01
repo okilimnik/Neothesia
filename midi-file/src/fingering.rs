@@ -4,7 +4,7 @@
 //!
 //! 1. Every note is assigned to a hand. When the file has exactly two tracks with
 //!    notes, the track with the higher average pitch is the right hand. Otherwise
-//!    notes from middle C upwards go to the right hand.
+//!    [`hands::split_hands`] splits the notes between the hands.
 //! 2. Per hand, notes are grouped into events (notes starting together form a chord)
 //!    and a dynamic program picks the finger assignment with the lowest total cost.
 //!    The cost rules are a simplified version of Parncutt et al. (1997), "An
@@ -19,12 +19,12 @@ use crate::MidiTrack;
 
 #[cfg(test)]
 mod corpus;
+pub mod hands;
 pub mod pig;
 #[cfg(test)]
 mod tune;
 
 const DRUM_CHANNEL: u8 = 9;
-const SPLIT_POINT: u8 = 60; // Middle C
 /// Notes starting within this window are treated as one chord.
 const CHORD_WINDOW: Duration = Duration::from_millis(30);
 /// A rest at least this long lets the hand reposition freely.
@@ -684,7 +684,10 @@ pub fn assign_fingering(tracks: &mut [MidiTrack]) {
         .map(|(i, _)| i)
         .collect();
 
-    let right_track = if note_tracks.len() == 2 {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    if note_tracks.len() == 2 {
+        // One track per hand: the higher one is the right hand
         let mean = |i: usize| {
             let notes: Vec<_> = tracks[i]
                 .notes
@@ -694,26 +697,46 @@ pub fn assign_fingering(tracks: &mut [MidiTrack]) {
             notes.iter().map(|n| n.note as f32).sum::<f32>() / notes.len() as f32
         };
         let (a, b) = (note_tracks[0], note_tracks[1]);
-        Some(if mean(a) >= mean(b) { a } else { b })
-    } else {
-        None
-    };
-
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    for &t in &note_tracks {
-        for (n, note) in tracks[t].notes.iter().enumerate() {
-            if !is_piano_note(note) {
-                continue;
+        let right_track = if mean(a) >= mean(b) { a } else { b };
+        for &t in &note_tracks {
+            for (n, note) in tracks[t].notes.iter().enumerate() {
+                if is_piano_note(note) {
+                    if t == right_track {
+                        right.push((t, n));
+                    } else {
+                        left.push((t, n));
+                    }
+                }
             }
-            let is_right = match right_track {
-                Some(rt) => t == rt,
-                None => note.note >= SPLIT_POINT,
-            };
-            if is_right {
-                right.push((t, n));
-            } else {
-                left.push((t, n));
+        }
+    } else {
+        // Otherwise split all notes between the hands
+        let refs: Vec<(usize, usize)> = note_tracks
+            .iter()
+            .flat_map(|&t| {
+                tracks[t]
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| is_piano_note(note))
+                    .map(move |(n, _)| (t, n))
+            })
+            .collect();
+        let notes: Vec<HandNote> = refs
+            .iter()
+            .map(|&(t, n)| {
+                let note = &tracks[t].notes[n];
+                HandNote {
+                    start: note.start.as_secs_f32(),
+                    end: note.end.as_secs_f32(),
+                    pitch: note.note,
+                }
+            })
+            .collect();
+        for (r, hand) in refs.into_iter().zip(hands::split_hands(&notes)) {
+            match hand {
+                Hand::Left => left.push(r),
+                Hand::Right => right.push(r),
             }
         }
     }
