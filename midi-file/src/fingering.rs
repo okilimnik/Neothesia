@@ -27,19 +27,14 @@ mod tune;
 const DRUM_CHANNEL: u8 = 9;
 /// Notes starting within this window are treated as one chord.
 const CHORD_WINDOW: Duration = Duration::from_millis(30);
-/// A rest at least this long lets the hand reposition freely.
-const REPOSITION_REST: f32 = 0.5;
-/// Notes closer than this count as fast for repeated notes and crossings.
-const FAST_IOI: f32 = 0.2;
-/// A gap of at least this long between notes counts as detached.
-const DETACHED_GAP: f32 = 0.08;
 
 macro_rules! weights {
     ($($(#[doc = $doc:literal])* $name:ident = $default:expr,)*) => {
         /// Weights of the fingering cost model. [`Weights::DEFAULT`] is what the app uses.
         ///
-        /// Defaults were fitted with `fingering::tune` (see there), except the timing
-        /// weights and `stretch`, which the benchmarks can't judge.
+        /// Defaults were fitted with `fingering::tune`: the timing weights on recorded
+        /// performances (PianoVAM), the rest on the Clementi Op. 42 editor fingerings
+        /// and the textbook corpus. `stretch` stays hand-set.
         #[derive(Debug, Clone, PartialEq)]
         pub struct Weights {
             $($(#[doc = $doc])* pub $name: f32,)*
@@ -107,15 +102,15 @@ weights! {
     /// Same finger on a fast repeated note
     fast_repeat = 2.0,
     /// Same finger on a different key, detached
-    detached_slide = 1.0,
+    detached_slide = 3.0,
     /// ... per semitone
-    detached_slide_per_semitone = 0.2,
+    detached_slide_per_semitone = 0.6,
     /// Same finger on a different key, legato
     slide = 50.0,
     /// Factor on pairwise costs for detached notes
-    detached = 0.6,
+    detached = 0.3,
     /// Factor on `drift` after a long rest, when the hand can lift and reposition
-    rest = 0.25,
+    rest = 0.75,
     /// Per semitone the hand position moves between single notes
     drift = 0.3,
     /// Per semitone the hand position moves around chords
@@ -138,6 +133,14 @@ weights! {
     three_four_five = 0.5,
     /// Thumb or little finger on a black key followed by a white key
     black_then_white = 6.0,
+    /// Seconds of silence after which the hand can lift and reposition freely
+    rest_gap = 0.25,
+    /// Seconds of gap from which notes count as detached ...
+    detached_gap = 0.16,
+    /// ... if the gap is also at least this share of the onset-to-onset time
+    detached_ratio = 0.25,
+    /// Onset-to-onset seconds below which notes count as fast
+    fast_ioi = 0.2,
 }
 
 /// Comfort table for finger pairs `(lo, hi)` with `lo < hi`, in semitones from the
@@ -254,18 +257,18 @@ impl Timing {
     }
 
     /// Long rest: the hand can reposition freely.
-    fn is_rest(self) -> bool {
-        self.gap >= REPOSITION_REST
+    fn is_rest(self, w: &Weights) -> bool {
+        self.gap >= w.rest_gap
     }
 
     /// Clearly detached (staccato or a short rest): the hand has a moment to move.
-    fn is_detached(self) -> bool {
-        self.gap >= DETACHED_GAP && self.gap >= self.ioi * 0.25
+    fn is_detached(self, w: &Weights) -> bool {
+        self.gap >= w.detached_gap && self.gap >= self.ioi * w.detached_ratio
     }
 
     /// 1.0 at moderate tempo, rising to 2.0 for very fast passages.
-    fn speed(self) -> f32 {
-        (FAST_IOI / self.ioi.max(0.01)).clamp(1.0, 2.0)
+    fn speed(self, w: &Weights) -> f32 {
+        (w.fast_ioi / self.ioi.max(0.01)).clamp(1.0, 2.0)
     }
 }
 
@@ -276,12 +279,12 @@ fn move_cost(fa: u8, a: Key, fb: u8, b: Key, timing: Timing, w: &Weights) -> f32
     if fa == fb {
         return if d == 0 {
             // Slow repeated notes stay on one finger; fast ones change fingers (3-2-1).
-            if timing.ioi < FAST_IOI {
+            if timing.ioi < w.fast_ioi {
                 w.fast_repeat
             } else {
                 0.0
             }
-        } else if timing.is_detached() {
+        } else if timing.is_detached(w) {
             // Detached: the hand can simply move with the same finger.
             w.detached_slide + d.abs() as f32 * w.detached_slide_per_semitone
         } else {
@@ -334,10 +337,10 @@ fn move_cost(fa: u8, a: Key, fb: u8, b: Key, timing: Timing, w: &Weights) -> f32
             4 => w.crossing_under_4,
             _ => 0.0,
         };
-        cost += crossing * timing.speed();
+        cost += crossing * timing.speed(w);
     }
 
-    if timing.is_detached() {
+    if timing.is_detached(w) {
         cost *= w.detached;
     }
     cost
@@ -421,7 +424,7 @@ fn anchor(fingers: &[u8], keys: &[Key]) -> f32 {
 
 fn transition_cost(a: &Event, fa: &[u8], b: &Event, fb: &[u8], w: &Weights) -> f32 {
     let timing = Timing::between(a, b);
-    if timing.is_rest() {
+    if timing.is_rest(w) {
         // The hand lifts during a rest: spans and crossings don't apply, only a
         // slight preference for not moving the hand far.
         return (anchor(fa, &a.keys) - anchor(fb, &b.keys)).abs() * w.drift * w.rest;
@@ -459,7 +462,7 @@ fn second_order_cost(
     if a.keys.len() != 1 || b.keys.len() != 1 || c.keys.len() != 1 {
         return 0.0;
     }
-    if Timing::between(a, b).is_rest() || Timing::between(b, c).is_rest() {
+    if Timing::between(a, b).is_rest(w) || Timing::between(b, c).is_rest(w) {
         return 0.0;
     }
     triple_cost(fa[0], a.keys[0], fb[0], b.keys[0], fc[0], c.keys[0], w)

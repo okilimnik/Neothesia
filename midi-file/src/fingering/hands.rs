@@ -470,6 +470,39 @@ mod tests {
         );
     }
 
+    /// Hand accuracy on recorded performances (PianoVAM, CC BY-NC, local only), over
+    /// notes with a real hand label:
+    /// `PIANOVAM_AUTO=<dir> cargo test --release -p midi-file pianovam_hand_split -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pianovam_hand_split() {
+        let dir = std::env::var("PIANOVAM_AUTO").expect("set PIANOVAM_AUTO");
+        let pieces: Vec<Vec<pig::PigNote>> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+            .map(|p| pig::parse(&std::fs::read_to_string(p).unwrap()).unwrap())
+            .collect();
+        let labelled_accuracy = |split: &dyn Fn(&[HandNote]) -> Vec<Hand>| {
+            let (mut correct, mut total) = (0, 0);
+            for piece in &pieces {
+                let input: Vec<HandNote> = piece.iter().map(|n| n.note).collect();
+                for (n, hand) in piece.iter().zip(split(&input)) {
+                    if n.finger.is_some() {
+                        total += 1;
+                        correct += usize::from(n.hand == hand);
+                    }
+                }
+            }
+            pct((correct, total))
+        };
+        eprintln!(
+            "PianoVAM hand split: middle C {:.1}%, ours {:.1}%",
+            labelled_accuracy(&middle_c),
+            labelled_accuracy(&split_hands)
+        );
+    }
+
     #[test]
     fn melody_over_bass() {
         // Bass C3 held under a melody that dips just below middle C (where a fixed
