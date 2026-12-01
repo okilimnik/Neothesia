@@ -5,7 +5,8 @@
 //! Viterbi search picks the cheapest sequence of splits. Costs: a hand spanning more
 //! than it can reach or playing more than five notes, a hand jumping away from where
 //! it last played (cheaper after a pause), each hand straying into the other's
-//! register, and the hands crossing.
+//! register, the hands crossing, and passing a line to the other hand when the hand
+//! playing it could reach the next notes.
 //!
 //! Hand positions depend on the whole path, so each Viterbi state carries the last
 //! position of each hand along its best path (a common approximation).
@@ -13,7 +14,8 @@
 use super::{CHORD_WINDOW, Hand, HandNote};
 
 /// Weights of the hand-splitting cost model. Defaults were fitted on the Clementi
-/// Op. 42 set (`tune_hand_weights`), keeping `max_span` at an octave.
+/// Op. 42 set (`tune_hand_weights`), keeping `max_span` at an octave; `switch` was
+/// picked by hand on Clementi and PianoVAM.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandWeights {
     /// Per semitone a hand's centre moves between the notes it plays
@@ -31,6 +33,9 @@ pub struct HandWeights {
     pub right_home: f32,
     /// Per semitone the left hand ends up above the right hand
     pub crossing: f32,
+    /// Passing a line to the other hand although the hand that just played could
+    /// reach the next notes within `max_span`
+    pub switch: f32,
 }
 
 impl HandWeights {
@@ -43,11 +48,12 @@ impl HandWeights {
         left_home: 64.0,
         right_home: 60.0,
         crossing: 3.0,
+        switch: 2.0,
     };
 }
 
 impl HandWeights {
-    pub const NAMES: [&str; 8] = [
+    pub const NAMES: [&str; 9] = [
         "movement",
         "movement_relax",
         "span",
@@ -56,9 +62,10 @@ impl HandWeights {
         "left_home",
         "right_home",
         "crossing",
+        "switch",
     ];
 
-    pub fn values(&self) -> [f32; 8] {
+    pub fn values(&self) -> [f32; 9] {
         [
             self.movement,
             self.movement_relax,
@@ -68,10 +75,11 @@ impl HandWeights {
             self.left_home,
             self.right_home,
             self.crossing,
+            self.switch,
         ]
     }
 
-    pub fn from_values(v: [f32; 8]) -> Self {
+    pub fn from_values(v: [f32; 9]) -> Self {
         Self {
             movement: v[0],
             movement_relax: v[1],
@@ -81,6 +89,7 @@ impl HandWeights {
             left_home: v[5],
             right_home: v[6],
             crossing: v[7],
+            switch: v[8],
         }
     }
 }
@@ -104,6 +113,9 @@ struct Event {
 #[derive(Clone, Copy)]
 struct Position {
     centre: f32,
+    /// Lowest and highest pitch it last played
+    low: u8,
+    high: u8,
     /// When the hand releases the notes it last played
     released: f32,
 }
@@ -114,6 +126,8 @@ struct State {
     back: usize,
     left: Option<Position>,
     right: Option<Position>,
+    /// The hand that played the last event, if it played it alone
+    last: Option<Hand>,
 }
 
 fn build_events(notes: &[HandNote]) -> Vec<Event> {
@@ -177,6 +191,8 @@ fn moved(prev: Option<Position>, pitches: &[u8], ends: &[f32]) -> Option<Positio
     } else {
         Some(Position {
             centre: centre(pitches),
+            low: pitches[0],
+            high: *pitches.last().unwrap(),
             released: ends.iter().copied().fold(f32::MIN, f32::max),
         })
     }
@@ -212,6 +228,7 @@ pub fn split_hands_with(notes: &[HandNote], w: &HandWeights) -> Vec<Hand> {
                         back: 0,
                         left: None,
                         right: None,
+                        last: None,
                     });
                     continue;
                 }
@@ -225,24 +242,49 @@ pub fn split_hands_with(notes: &[HandNote], w: &HandWeights) -> Vec<Hand> {
                 local += (w.right_home - centre(right)).max(0.0) * w.register;
             }
 
-            let candidates: Vec<(usize, Option<Position>, Option<Position>, f32)> = if i == 0 {
-                vec![(0, None, None, 0.0)]
+            let candidates: Vec<(usize, State)> = if i == 0 {
+                vec![(
+                    0,
+                    State {
+                        cost: 0.0,
+                        back: 0,
+                        left: None,
+                        right: None,
+                        last: None,
+                    },
+                )]
             } else {
                 states[i - 1]
                     .iter()
                     .enumerate()
                     .filter(|(_, st)| st.cost.is_finite())
-                    .map(|(j, st)| (j, st.left, st.right, st.cost))
+                    .map(|(j, st)| (j, st.clone()))
                     .collect()
             };
 
+            let hand = match (left.is_empty(), right.is_empty()) {
+                (false, true) => Some(Hand::Left),
+                (true, false) => Some(Hand::Right),
+                _ => None,
+            };
             let mut best = State {
                 cost: f32::INFINITY,
                 back: 0,
                 left: None,
                 right: None,
+                last: None,
             };
-            for (j, prev_left, prev_right, prev_cost) in candidates {
+            for (
+                j,
+                State {
+                    cost: prev_cost,
+                    left: prev_left,
+                    right: prev_right,
+                    last: prev_last,
+                    ..
+                },
+            ) in candidates
+            {
                 let new_left = moved(prev_left, left, left_ends);
                 let new_right = moved(prev_right, right, right_ends);
                 let mut cost = prev_cost
@@ -252,12 +294,31 @@ pub fn split_hands_with(notes: &[HandNote], w: &HandWeights) -> Vec<Hand> {
                 if let (Some(l), Some(r)) = (new_left, new_right) {
                     cost += (l.centre - r.centre).max(0.0) * w.crossing;
                 }
+                // A single line handed over to the other hand, although the hand
+                // that just played could have reached it
+                if let (Some(hand), Some(prev)) = (hand, prev_last)
+                    && hand != prev
+                {
+                    let prev_pos = if prev == Hand::Left {
+                        prev_left
+                    } else {
+                        prev_right
+                    };
+                    if let Some(p) = prev_pos {
+                        let low = p.low.min(event.pitches[0]);
+                        let high = p.high.max(*event.pitches.last().unwrap());
+                        if ((high - low) as f32) <= w.max_span {
+                            cost += w.switch;
+                        }
+                    }
+                }
                 if cost < best.cost {
                     best = State {
                         cost,
                         back: j,
                         left: new_left,
                         right: new_right,
+                        last: hand,
                     };
                 }
             }
@@ -353,7 +414,7 @@ mod tests {
         let pieces = load_clementi();
         let train: Vec<_> = pieces.iter().step_by(2).cloned().collect();
         let test: Vec<_> = pieces.iter().skip(1).step_by(2).cloned().collect();
-        let score = |set: &[Vec<pig::PigNote>], v: [f32; 8]| {
+        let score = |set: &[Vec<pig::PigNote>], v: [f32; 9]| {
             let w = HandWeights::from_values(v);
             pct(accuracy(set, |n| split_hands_with(n, &w)))
         };
@@ -522,5 +583,26 @@ mod tests {
         let hands = split_hands(&notes);
         assert_eq!(hands[0], Hand::Left);
         assert!(hands[1..].iter().all(|h| *h == Hand::Right), "{hands:?}");
+    }
+
+    #[test]
+    fn melody_stays_in_one_hand() {
+        // Ode to Joy in C position (C4-G4), one note per beat: without a cost for
+        // switching hands, D4 and C4 went to the left hand.
+        let melody = [
+            64, 64, 65, 67, 67, 65, 64, 62, 60, 60, 62, 64, 64, 62, 62, 64, 64, 65, 67, 67, 65, 64,
+            62, 60, 60, 62, 64, 62, 60, 60,
+        ];
+        let notes: Vec<HandNote> = melody
+            .iter()
+            .enumerate()
+            .map(|(i, p)| HandNote {
+                start: i as f32,
+                end: i as f32 + 0.92,
+                pitch: *p,
+            })
+            .collect();
+        let hands = split_hands(&notes);
+        assert!(hands.iter().all(|h| *h == Hand::Right), "{hands:?}");
     }
 }
