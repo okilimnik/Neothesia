@@ -375,6 +375,13 @@ impl ApplicationHandler<NeothesiaEvent> for NeothesiaBootstrap {
             app.about_to_wait(event_loop)
         }
     }
+
+    fn exiting(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
+        // Drop the app here, so its Context saves the config. On macOS, quitting
+        // through the app menu (Cmd+Q) terminates the process without returning from
+        // `run_app`, so nothing would be dropped otherwise.
+        self.0.take();
+    }
 }
 
 fn main() {
